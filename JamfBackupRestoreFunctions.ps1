@@ -229,7 +229,7 @@ function Format-XML {
 
     try {
         # Read the entire file as a single string
-        $content = Get-Content -Path $FilePath -Raw
+        $content = Get-Content -LiteralPath $FilePath -Raw
 
         # Remove any non-printable characters except tab, newline, and carriage return
         $cleanContent = $content -replace '[^\x09\x0A\x0D -~]', ''
@@ -258,7 +258,7 @@ function Ensure-DirectoryExists {
     param (
         [string]$DirectoryPath
     )
-    if (-not (Test-Path $DirectoryPath)) {
+    if (-not (Test-Path -LiteralPath $DirectoryPath)) {
         New-Item -Path $DirectoryPath -ItemType Directory -Force | Out-Null
     }
 }
@@ -280,7 +280,8 @@ function ConvertTo-JamfPathSegment {
     if ([string]::IsNullOrWhiteSpace($Name)) {
         return $null
     }
-    $safe = $Name -replace '[<>:"/\\|?*\x00-\x1F]', '_'
+    # Brackets are wildcards for -Path, so they are replaced along with other illegal characters.
+    $safe = $Name -replace '[[\]<>:"/\\|?*\x00-\x1F]', '_'
     $safe = $safe.Trim().Trim('.')
     if ([string]::IsNullOrWhiteSpace($safe)) {
         return $null
@@ -462,11 +463,13 @@ function Download-JamfObject {
             # Parse XML content
             [xml]$xml = $jamfObject.plist
 
-            # HasSites is passed by Download-JamfObjects. A direct call looks it up once.
+            # HasSites is passed by Download-JamfObjects. A direct call looks it up once, and only for resources that use a site folder.
             if ($PSBoundParameters.ContainsKey('HasSites') -and $null -ne $HasSites) {
                 $instanceHasSites = [bool]$HasSites
-            } else {
+            } elseif (Test-JamfResourceUsesSiteFolder -Resource $Resource) {
                 $instanceHasSites = Test-JamfInstanceHasSite
+            } else {
+                $instanceHasSites = $false
             }
 
             $subfolder = Get-JamfExportSubfolder -Resource $Resource -Xml $xml -HasSites $instanceHasSites
@@ -704,7 +707,7 @@ function Upload-JamfObject {
 
     # Read the payload from the file.
     try {
-        $payload = Get-Content -Path $FilePath -Raw
+        $payload = Get-Content -LiteralPath $FilePath -Raw
     } catch {
         throw "Failed to read file '$FilePath': $_"
     }
@@ -741,12 +744,40 @@ function Upload-JamfObject {
     }
 }
 function Get-JamfBackupFile {
-    # Restore candidates, including site and smart/static subfolders plus older flat backups
+    # Restore candidates from site and group subfolders and from older flat backups.
+    # Files that share an object ID collapse to one file: the newest, or the nested copy when times match.
     param (
         [string]$SourceDirectory,
         [string]$FilePattern = '*.xml'
     )
-    return @(Get-ChildItem -Path $SourceDirectory -Filter $FilePattern -File -Recurse)
+
+    $files = @(Get-ChildItem -LiteralPath $SourceDirectory -Filter $FilePattern -File -Recurse)
+    $withoutId = @()
+    $byId = @{}
+
+    foreach ($file in $files) {
+        if ($file.BaseName -notmatch '^(\d+)_') {
+            $withoutId += $file
+            continue
+        }
+
+        $id = $Matches[1]
+        if (-not $byId.ContainsKey($id)) {
+            $byId[$id] = $file
+            continue
+        }
+
+        $current = $byId[$id]
+        $fileDepth = @($file.FullName.Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries)).Count
+        $currentDepth = @($current.FullName.Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries)).Count
+        $isNewer = $file.LastWriteTimeUtc -gt $current.LastWriteTimeUtc
+        $sameTimeAndDeeper = ($file.LastWriteTimeUtc -eq $current.LastWriteTimeUtc) -and ($fileDepth -gt $currentDepth)
+        if ($isNewer -or $sameTimeAndDeeper) {
+            $byId[$id] = $file
+        }
+    }
+
+    return @(@($byId.Values) + $withoutId | Sort-Object -Property FullName)
 }
 function Upload-JamfObjects {
     [CmdletBinding()]
@@ -773,7 +804,7 @@ function Upload-JamfObjects {
     )
 
     # Verify source directory exists
-    if (-not (Test-Path $SourceDirectory)) {
+    if (-not (Test-Path -LiteralPath $SourceDirectory)) {
         Write-Error "Source directory not found: $SourceDirectory"
         return
     }
