@@ -22,6 +22,9 @@ A PowerShell-based utility for backing up and restoring JAMF Pro configurations 
   - 🏷️ Categories
   - 🚫 Restricted Software
   - 📊 Extension Attributes
+  - Users and user groups
+  - Mac applications
+  - Sites, printers, and dock items
 
 ## 🚀 Getting Started
 
@@ -44,9 +47,12 @@ A PowerShell-based utility for backing up and restoring JAMF Pro configurations 
     Password     = "password"           # Leave empty if using API credentials
     #clientId     = "your-client-id"    # Fill if using API credentials
     #clientSecret = "your-client-secret"# Fill if using API credentials
-    DataFolder   = Join-Path (Get-Location) "JAMF_Backup"
-    ApiVersion   = "classic"           # Use 'v1','v2' or 'classic'
-    Token        = $null
+    DataFolder         = Join-Path (Get-Location) "JAMF_Backup"
+    UseDatedSubfolder  = $false          # When $true, use a dated folder under DataFolder
+    DateFolderFormat   = "MM-dd-yyyy"    # Used only when UseDatedSubfolder is $true
+    DefaultSiteName    = "GLOB"          # Folder for objects with no site when sites exist
+    ApiVersion         = "classic"       # Use 'v1','v2' or 'classic'
+    Token              = $null
 }
 
 ```
@@ -86,7 +92,13 @@ $script:Config.Token = Get-JamfToken @tokenParams
     "categories",
     "computers",
     "mobiledevices",
-    "mobiledeviceapplications"
+    "mobiledeviceapplications",
+    "macapplications",
+    "users",
+    "usergroups",
+    "sites",
+    "printers",
+    "dockitems"
 ) | ForEach-Object {
     Download-JamfObjects -resource $_ -ClearExports
 }
@@ -134,7 +146,14 @@ Invalidate-JamfToken -Token $script:Config.Token
 
 ## 📁 Backup Structure
 
-Backups are organized in the following structure:
+Backups are written under `DataFolder` (by default `JAMF_Backup` in the working directory). `UseDatedSubfolder` is off by default, so that path does not change. Set it to `$true` to add a date folder (`DateFolderFormat`, default `MM-dd-yyyy`) under `DataFolder`. Downloads and `Upload-JamfObjects` both use that folder.
+
+When the Jamf instance has no sites, files stay in the resource folder. Computer groups, mobile device groups, and user groups still use `smart` and `static` subfolders.
+
+When the instance has at least one site, site-aware resources (including users and user groups) are stored in a folder named for the object's site. An empty site, or a site name of `NONE`, uses `DefaultSiteName` (`GLOB` unless you change it). A user assigned to more than one site is stored in one folder whose name joins those site names with `_`. Groups are nested as `smart/<site>` or `static/<site>`.
+
+`Upload-JamfObjects` searches these subfolders, and still finds files left directly in the resource folder by an older backup. Pass the full relative path to `Upload-JamfObject` when you restore a single file.
+
 ```
 JAMF_Backup/
 ├── buildings/
@@ -142,23 +161,38 @@ JAMF_Backup/
 ├── computer-prestages/
 ├── computerextensionattributes/
 ├── computergroups/
+│   ├── smart/
+│   │   ├── East/
+│   │   └── GLOB/
+│   └── static/
+│       └── East/
 ├── computers/
+│   ├── East/
+│   └── GLOB/
 ├── departments/
+├── dockitems/
+├── macapplications/
 ├── mobiledeviceapplications/
 ├── mobiledeviceconfigurationprofiles/
 ├── mobiledeviceextensionattributes/
 ├── mobiledevicegroups/
 ├── mobiledevices/
 ├── osxconfigurationprofiles/
-└── policies/
-    ├── 1_Policy_Name.xml
-    └── 2_Policy_Name.xml
+├── policies/
+│   ├── East/
+│   │   └── 1_Policy_Name.xml
+│   └── GLOB/
+│       └── 2_Policy_Name.xml
+├── printers/
 ├── restrictedsoftware/
-└── scripts/
-    ├── 1_Script_Name.xml
-    ├── 1_Script_Name.sh
-    ├── 2_Script_Name.xml
-    └── 2_Script_Name.sh
+├── scripts/
+│   ├── 1_Script_Name.xml
+│   ├── 1_Script_Name.sh
+│   ├── 2_Script_Name.xml
+│   └── 2_Script_Name.sh
+├── sites/
+├── usergroups/
+└── users/
 ```
 
 ## 🔐 Security Features

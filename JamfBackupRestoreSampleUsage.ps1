@@ -34,7 +34,12 @@ $script:Config.Token = Get-JamfToken @tokenParams
     "computers",
     "mobiledevices",
     "mobiledeviceapplications",
-    "macapplications"
+    "macapplications",
+    "users",
+    "usergroups",
+    "sites",
+    "printers",
+    "dockitems"
 ) | ForEach-Object {
     Download-JamfObjects -resource $_ -ClearExports
 }
