@@ -11,7 +11,7 @@
     Author         : Jorge Suarez
     Prerequisite   : PowerShell
     Dependencies   : Requires access to Jamf Pro API
-    Version        : 0.1.4
+    Version        : 0.1.5
     Contributors   : Cyril Niklaus, wewenttothemoon
 
 .COMPONENT
@@ -229,7 +229,7 @@ function Format-XML {
 
     try {
         # Read the entire file as a single string
-        $content = Get-Content -Path $FilePath -Raw
+        $content = Get-Content -LiteralPath $FilePath -Raw
 
         # Remove any non-printable characters except tab, newline, and carriage return
         $cleanContent = $content -replace '[^\x09\x0A\x0D -~]', ''
@@ -258,7 +258,7 @@ function Ensure-DirectoryExists {
     param (
         [string]$DirectoryPath
     )
-    if (-not (Test-Path $DirectoryPath)) {
+    if (-not (Test-Path -LiteralPath $DirectoryPath)) {
         New-Item -Path $DirectoryPath -ItemType Directory -Force | Out-Null
     }
 }
@@ -271,68 +271,208 @@ function Get-SanitizedDisplayName {
     $sanitizedName = $Name -replace '[^\x30-\x39\x41-\x5A\x61-\x7A]+', '_'
     return "$($id)_$sanitizedName"
 }
+function ConvertTo-JamfPathSegment {
+    # Makes a single path segment safe on Windows and Unix filesystems
+    param (
+        [AllowEmptyString()]
+        [string]$Name
+    )
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        return $null
+    }
+    # Brackets are wildcards for -Path, so they are replaced along with other illegal characters.
+    $safe = $Name -replace '[[\]<>:"/\\|?*\x00-\x1F]', '_'
+    $safe = $safe.Trim().Trim('.')
+    if ([string]::IsNullOrWhiteSpace($safe)) {
+        return $null
+    }
+    return $safe
+}
+function Get-JamfDefaultSiteName {
+    # Folder used when the instance has sites but the object is not assigned to one
+    $configured = $null
+    if ($null -ne $Config -and $Config -is [System.Collections.IDictionary] -and $Config.Contains('DefaultSiteName')) {
+        $configured = [string]$Config.DefaultSiteName
+    }
+    if ([string]::IsNullOrWhiteSpace($configured)) {
+        $configured = 'GLOB'
+    }
+    $safe = ConvertTo-JamfPathSegment -Name $configured
+    if ([string]::IsNullOrWhiteSpace($safe)) {
+        return 'GLOB'
+    }
+    return $safe
+}
+function Get-JamfSiteFolderName {
+    # Resolves one folder name from a site value, including users assigned to several sites
+    param (
+        $RawSiteName,
+        [string]$DefaultSiteName
+    )
+
+    $names = @()
+    foreach ($item in @($RawSiteName)) {
+        if ($null -eq $item) {
+            continue
+        }
+        $text = if ($item -is [System.Xml.XmlElement]) { $item.InnerText } else { [string]$item }
+        if (-not [string]::IsNullOrWhiteSpace($text)) {
+            $names += $text.Trim()
+        }
+    }
+
+    $assigned = @($names | Where-Object { $_.ToUpperInvariant() -ne 'NONE' })
+    if ($assigned.Count -eq 0) {
+        return $DefaultSiteName
+    }
+
+    $segments = @()
+    foreach ($site in ($assigned | Select-Object -Unique)) {
+        $segment = ConvertTo-JamfPathSegment -Name $site
+        if (-not [string]::IsNullOrWhiteSpace($segment)) {
+            $segments += $segment
+        }
+    }
+
+    if ($segments.Count -eq 0) {
+        return $DefaultSiteName
+    }
+    return ($segments -join '_')
+}
+function Test-JamfResourceUsesSiteFolder {
+    # Resources whose backup path can include a site folder
+    param (
+        [string]$Resource
+    )
+    return $Resource -in @(
+        'computergroups',
+        'computers',
+        'macapplications',
+        'mobiledeviceapplications',
+        'mobiledeviceconfigurationprofiles',
+        'mobiledevicegroups',
+        'osxconfigurationprofiles',
+        'policies',
+        'restrictedsoftware',
+        'users',
+        'usergroups'
+    )
+}
+function Get-JamfExportSubfolder {
+    # Relative folder under the resource directory. Empty when the object stays at the resource root.
+    param (
+        [string]$Resource,
+        [xml]$Xml,
+        [bool]$HasSites
+    )
+
+    $groupType = $null
+    if ($Resource -in @('computergroups', 'mobiledevicegroups', 'usergroups')) {
+        $isSmartNode = $Xml.SelectSingleNode('//is_smart')
+        if ($null -ne $isSmartNode) {
+            $groupType = if ($isSmartNode.InnerText -eq 'true') { 'smart' } else { 'static' }
+        }
+    }
+
+    $siteName = $null
+    if ($HasSites -and (Test-JamfResourceUsesSiteFolder -Resource $Resource)) {
+        $rawSiteName = switch ($Resource) {
+            'computergroups' { $Xml.computer_group.site.name }
+            'computers' { $Xml.computer.general.site.name }
+            'macapplications' { $Xml.mac_application.general.site.name }
+            'mobiledeviceapplications' { $Xml.mobile_device_application.general.site.name }
+            'mobiledeviceconfigurationprofiles' { $Xml.mobile_device_configuration_profile.general.site.name }
+            'mobiledevicegroups' { $Xml.mobile_device_group.site.name }
+            'osxconfigurationprofiles' { $Xml.os_x_configuration_profile.general.site.name }
+            'policies' { $Xml.policy.general.site.name }
+            'restrictedsoftware' { $Xml.restricted_software.general.site.name }
+            'users' { $Xml.user.sites.site.name }
+            'usergroups' { $Xml.user_group.site.name }
+        }
+        $siteName = Get-JamfSiteFolderName -RawSiteName $rawSiteName -DefaultSiteName (Get-JamfDefaultSiteName)
+    }
+
+    if ($groupType) {
+        if ($HasSites -and $siteName) {
+            return (Join-Path -Path $groupType -ChildPath $siteName)
+        }
+        return $groupType
+    }
+    if ($siteName) {
+        return $siteName
+    }
+    return ''
+}
+function Test-JamfInstanceHasSite {
+    # True when the Jamf instance has at least one configured site
+    $sitesXml = Invoke-JamfApiCall -Endpoint 'sites' -Method 'GET' -ApiVersion 'classic' -XML:$true
+    if ([string]::IsNullOrWhiteSpace([string]$sitesXml)) {
+        return $false
+    }
+    $sizeText = ([xml]$sitesXml).sites.size
+    if ([string]::IsNullOrWhiteSpace([string]$sizeText)) {
+        return $false
+    }
+    return ([int]$sizeText -ne 0)
+}
+function Get-JamfDataFolder {
+    # DataFolder, plus an optional dated child when UseDatedSubfolder is set
+    $folder = $null
+    if ($null -ne $Config) {
+        $folder = $Config.DataFolder
+    }
+    if ([string]::IsNullOrWhiteSpace([string]$folder)) {
+        $folder = Join-Path (Get-Location) 'JAMF_Backup'
+    }
+
+    $useDated = $false
+    if ($null -ne $Config -and $Config -is [System.Collections.IDictionary] -and $Config.Contains('UseDatedSubfolder')) {
+        $useDated = [bool]$Config.UseDatedSubfolder
+    }
+    if ($useDated) {
+        $format = 'MM-dd-yyyy'
+        if ($Config.Contains('DateFolderFormat') -and -not [string]::IsNullOrWhiteSpace([string]$Config.DateFolderFormat)) {
+            $format = [string]$Config.DateFolderFormat
+        }
+        $folder = Join-Path $folder (Get-Date -Format $format)
+    }
+    return $folder
+}
 function Download-JamfObject {
-    # Downloads and saves Jamf objects with their associated files
+    # Downloads and saves Jamf objects with their associated files.
+    # Pass -HasSites from Download-JamfObjects so the sites lookup is not repeated per object.
     param (
         [string]$Id,
         [string]$Resource,
-        [string]$DownloadDirectory
+        [string]$DownloadDirectory,
+        [object]$HasSites
     )
 
     try {
         # Validate token status before proceeding
         Test-AndRenewAPIToken -BaseUrl $Config.BaseUrl -Token $Config.Token
-        
+
         # Get object details from Jamf
         $jamfObject = Get-JamfObject -Id $Id -Resource $Resource
         $extension = if ($Resource -eq "computer-prestages") { "json" } else { "xml" }
         $displayName = Get-SanitizedDisplayName -Id $Id -Name $jamfObject.name
 
-        # Define resources that can be organized by site
-        $siteBasedResources = @(
-            "computergroups",
-            "computers",
-            "macapplications",
-            "mobiledeviceapplications",
-            "mobiledeviceconfigurationprofiles",
-            "mobiledevicegroups",
-            "osxconfigurationprofiles",
-            "policies",
-            "restrictedsoftware"
-        )
-
-        $subfolder = ""
         $targetDir = $DownloadDirectory  # default target directory
 
         if ($jamfObject.plist) {
             # Parse XML content
             [xml]$xml = $jamfObject.plist
 
-            # Set subfolder based on group type (smart vs static)
-            if ($Resource -in @("computergroups", "mobiledevicegroups")) {
-                $subfolder = if ($xml.SelectSingleNode("//is_smart").InnerText -eq 'true') { "smart" } else { "static" }
-            } 
-            # Organize by site if applicable
-            elseif ($siteBasedResources -contains $Resource) {
-                $siteName = switch ($Resource) {
-                    "computergroups" { $xml.computer_group.site.name }
-                    "computers" { $xml.computer.general.site.name }
-                    "macapplications" { $xml.mac_application.general.site.name }
-                    "mobiledeviceapplications" { $xml.mobile_device_application.general.site.name }
-                    "mobiledeviceconfigurationprofiles" { $xml.mobile_device_configuration_profile.general.site.name }
-                    "mobiledevicegroups" { $xml.mobile_device_group.site.name }
-                    "osxconfigurationprofiles" { $xml.os_x_configuration_profile.general.site.name }
-                    "policies" { $xml.policy.general.site.name }
-                    "restrictedsoftware" { $xml.restricted_software.general.site.name }
-                }
-
-                # Set site-based subfolder if site exists and isn't 'NONE'
-                if (-not [string]::IsNullOrWhiteSpace($siteName)) {
-                    $subfolder = if ($siteName -ne 'NONE') { $siteName }
-                }
+            # HasSites is passed by Download-JamfObjects. A direct call looks it up once, and only for resources that use a site folder.
+            if ($PSBoundParameters.ContainsKey('HasSites') -and $null -ne $HasSites) {
+                $instanceHasSites = [bool]$HasSites
+            } elseif (Test-JamfResourceUsesSiteFolder -Resource $Resource) {
+                $instanceHasSites = Test-JamfInstanceHasSite
+            } else {
+                $instanceHasSites = $false
             }
 
-            # Create and use subfolder if specified
+            $subfolder = Get-JamfExportSubfolder -Resource $Resource -Xml $xml -HasSites $instanceHasSites
             if ($subfolder) {
                 $targetDir = Join-Path -Path $DownloadDirectory -ChildPath $subfolder
             }
@@ -421,8 +561,15 @@ function Download-JamfObjects {
         [switch]$ClearExports       # Optional: Clear existing exports before downloading
     )
 
+    # Look up sites once for resources that use them, then pass the result into each object download.
+    $instanceHasSites = $false
+    if (Test-JamfResourceUsesSiteFolder -Resource $Resource) {
+        Test-AndRenewAPIToken -BaseUrl $Config.BaseUrl -Token $Config.Token
+        $instanceHasSites = Test-JamfInstanceHasSite
+    }
+
     # Construct the download directory path using the resource type
-    $downloadDirectory = Join-Path -Path $Config.DataFolder -ChildPath $Resource
+    $downloadDirectory = Join-Path -Path (Get-JamfDataFolder) -ChildPath $Resource
 
     # If ClearExports is specified, remove existing directory and its contents
     if ($ClearExports -and (Test-Path $downloadDirectory)) { Remove-Item $downloadDirectory -Recurse -Force }
@@ -431,7 +578,7 @@ function Download-JamfObjects {
 
     if ($Id) {
         # Download a single object if ID is provided
-        Download-JamfObject -Id $Id -Resource $Resource -DownloadDirectory $downloadDirectory
+        Download-JamfObject -Id $Id -Resource $Resource -DownloadDirectory $downloadDirectory -HasSites $instanceHasSites
     } else {
         # Download all objects of the specified resource type
         Write-Host "Exporting all [$Resource] objects" -NoNewline -ForegroundColor Cyan
@@ -441,9 +588,9 @@ function Download-JamfObjects {
             foreach ($objectId in $objectIds) {
                 # Verify token is valid before each download
                 Test-AndRenewAPIToken -BaseUrl $Config.BaseUrl -Token $Config.Token
-            
+
                 # Download each object individually
-                Download-JamfObject -Id $objectId -Resource $Resource -DownloadDirectory $downloadDirectory
+                Download-JamfObject -Id $objectId -Resource $Resource -DownloadDirectory $downloadDirectory -HasSites $instanceHasSites
             }
             Write-Host " - ✅" -ForegroundColor Green
         } catch {
@@ -560,7 +707,7 @@ function Upload-JamfObject {
 
     # Read the payload from the file.
     try {
-        $payload = Get-Content -Path $FilePath -Raw
+        $payload = Get-Content -LiteralPath $FilePath -Raw
     } catch {
         throw "Failed to read file '$FilePath': $_"
     }
@@ -596,6 +743,42 @@ function Upload-JamfObject {
         throw "Error uploading Jamf object to resource '$Resource': $_"
     }
 }
+function Get-JamfBackupFile {
+    # Restore candidates from site and group subfolders and from older flat backups.
+    # Files that share an object ID collapse to one file: the newest, or the nested copy when times match.
+    param (
+        [string]$SourceDirectory,
+        [string]$FilePattern = '*.xml'
+    )
+
+    $files = @(Get-ChildItem -LiteralPath $SourceDirectory -Filter $FilePattern -File -Recurse)
+    $withoutId = @()
+    $byId = @{}
+
+    foreach ($file in $files) {
+        if ($file.BaseName -notmatch '^(\d+)_') {
+            $withoutId += $file
+            continue
+        }
+
+        $id = $Matches[1]
+        if (-not $byId.ContainsKey($id)) {
+            $byId[$id] = $file
+            continue
+        }
+
+        $current = $byId[$id]
+        $fileDepth = @($file.FullName.Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries)).Count
+        $currentDepth = @($current.FullName.Split([char[]]@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries)).Count
+        $isNewer = $file.LastWriteTimeUtc -gt $current.LastWriteTimeUtc
+        $sameTimeAndDeeper = ($file.LastWriteTimeUtc -eq $current.LastWriteTimeUtc) -and ($fileDepth -gt $currentDepth)
+        if ($isNewer -or $sameTimeAndDeeper) {
+            $byId[$id] = $file
+        }
+    }
+
+    return @(@($byId.Values) + $withoutId | Sort-Object -Property FullName)
+}
 function Upload-JamfObjects {
     [CmdletBinding()]
     param(
@@ -603,9 +786,9 @@ function Upload-JamfObjects {
         [Parameter(Mandatory = $true)]
         [string]$Resource,
 
-        # Directory containing the objects to upload
+        # Directory containing the objects to upload. Matches Download-JamfObjects, including a dated subfolder when enabled.
         [Parameter(Mandatory = $false)]
-        [string]$SourceDirectory = (Join-Path (Get-Location) "$($Config.DataFolder)/$Resource"),
+        [string]$SourceDirectory = (Join-Path (Get-JamfDataFolder) $Resource),
 
         # File pattern to match (defaults to XML files)
         [Parameter(Mandatory = $false)]
@@ -621,13 +804,13 @@ function Upload-JamfObjects {
     )
 
     # Verify source directory exists
-    if (-not (Test-Path $SourceDirectory)) {
+    if (-not (Test-Path -LiteralPath $SourceDirectory)) {
         Write-Error "Source directory not found: $SourceDirectory"
         return
     }
 
-    # Get all files matching the pattern
-    $files = Get-ChildItem -Path $SourceDirectory -Filter $FilePattern
+    # Include site and group subfolders. Flat files from older backups are still included.
+    $files = Get-JamfBackupFile -SourceDirectory $SourceDirectory -FilePattern $FilePattern
 
     foreach ($file in $files) {
         # Extract ID from filename (assumes format: "ID_Name.xml")
