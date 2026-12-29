@@ -43,8 +43,9 @@ function Get-JamfActiveConfig {
         return $configVar.Value
     }
 
-    if ($null -ne $script:Config -and $script:Config -is [System.Collections.IDictionary]) {
-        return $script:Config
+    $scriptConfigVar = Get-Variable -Name 'Config' -Scope Script -ErrorAction SilentlyContinue
+    if ($null -ne $scriptConfigVar -and $scriptConfigVar.Value -is [System.Collections.IDictionary]) {
+        return $scriptConfigVar.Value
     }
 
     return $null
@@ -272,7 +273,7 @@ function Get-JamfToken {
         }
     } else {
         if (-not $PSBoundParameters.ContainsKey('BaseUrl')) {
-            $BaseUrl = [string](Get-JamfConfigValue -Key 'BaseUrl')
+            $BaseUrl = [string](Get-JamfConfigValue -Key 'BaseUrl' -Configuration $targetConfig)
         }
 
         $explicitBasic = $PSBoundParameters.ContainsKey('Username') -or
@@ -283,18 +284,24 @@ function Get-JamfToken {
 
         if (-not $explicitBasic) {
             if (-not $PSBoundParameters.ContainsKey('ClientId')) {
-                $ClientId = [string](Get-JamfConfigValue -Key 'ClientId')
+                $ClientId = [string](Get-JamfConfigValue -Key 'ClientId' -Configuration $targetConfig)
             }
             if (-not $PSBoundParameters.ContainsKey('ClientSecret')) {
-                $ClientSecret = [string](Get-JamfConfigValue -Key 'ClientSecret')
+                $ClientSecret = [string](Get-JamfConfigValue -Key 'ClientSecret' -Configuration $targetConfig)
             }
         }
         if (-not $explicitOAuth) {
             if (-not $PSBoundParameters.ContainsKey('Username')) {
-                $Username = [string](Get-JamfConfigValue -Key 'Username')
+                $Username = [string](Get-JamfConfigValue -Key 'Username' -Configuration $targetConfig)
             }
             if (-not $PSBoundParameters.ContainsKey('Password')) {
-                $Password = [string](Get-JamfConfigValue -Key 'Password')
+                $Password = [string](Get-JamfConfigValue -Key 'Password' -Configuration $targetConfig)
+            }
+            if (-not $explicitBasic) {
+                $configCred = Get-JamfConfigValue -Key 'Credential' -Configuration $targetConfig
+                if ($configCred -is [PSCredential]) {
+                    $Credential = $configCred
+                }
             }
         }
     }
@@ -602,8 +609,11 @@ function Invoke-JamfApiCall {
                 continue
             }
 
-            # Handle transient rate-limiting (429) and server errors (5xx) with backoff
-            if ($statusCode -in @(429, 500, 502, 503, 504) -and $attempt -lt $MaxRetries) {
+            # Handle transient rate-limiting (429) for all methods and server errors (5xx) for idempotent methods only
+            $normalizedMethod = $Method.ToUpperInvariant()
+            $isIdempotentMethod = $normalizedMethod -in @('GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE')
+            $isRetryableStatus = ($statusCode -eq 429) -or ($isIdempotentMethod -and $statusCode -in @(500, 502, 503, 504))
+            if ($isRetryableStatus -and $attempt -lt $MaxRetries) {
                 $delaySeconds = Get-JamfRetryDelay -ErrorRecord $_ -Attempt $attempt -BaseDelaySeconds $BaseRetryDelaySeconds
                 Write-Warning "Transient HTTP $statusCode on $Method $fullUrl. Retrying in $delaySeconds second(s) (attempt $($attempt + 1) of $MaxRetries)..."
                 Invoke-JamfRetryDelay -Seconds $delaySeconds
@@ -1142,7 +1152,7 @@ function Export-JamfResource {
     $crossIcon = [char]0x274C
 
     Write-Host "Exporting all [$Resource] objects" -NoNewline -ForegroundColor Cyan
-    $objectIds = Get-JamfObjectId -Resource $Resource
+    $objectIds = @(Get-JamfObjectId -Resource $Resource)
     try {
         foreach ($objectId in $objectIds) {
             Export-JamfObject -Id $objectId -Resource $Resource -DownloadDirectory $downloadDirectory -HasSites $instanceHasSites
@@ -1357,6 +1367,48 @@ function Revoke-JamfToken {
     }
 }
 
+function Sync-JamfPrestageVersionLock {
+    <#
+    .SYNOPSIS
+        Synchronizes versionLock fields on a computer-prestage payload object for create (0) or update (live server values).
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [PSCustomObject]$PayloadObject,
+
+        [PSCustomObject]$LiveObject,
+
+        [switch]$IsNested
+    )
+
+    if ($null -eq $LiveObject) {
+        if (-not $IsNested -or $null -ne $PayloadObject.PSObject.Properties['versionLock']) {
+            $PayloadObject | Add-Member -NotePropertyName 'versionLock' -NotePropertyValue 0 -Force
+        }
+
+        foreach ($prop in @($PayloadObject.PSObject.Properties)) {
+            if ($prop.Value -is [PSCustomObject]) {
+                Sync-JamfPrestageVersionLock -PayloadObject $prop.Value -IsNested
+            }
+        }
+        return
+    }
+
+    if ($null -ne $LiveObject.PSObject.Properties['versionLock'] -and $null -ne $LiveObject.versionLock) {
+        $PayloadObject | Add-Member -NotePropertyName 'versionLock' -NotePropertyValue $LiveObject.versionLock -Force
+    }
+
+    foreach ($prop in @($PayloadObject.PSObject.Properties)) {
+        if ($prop.Value -is [PSCustomObject] -and $null -ne $LiveObject.PSObject.Properties[$prop.Name]) {
+            $liveChild = $LiveObject.($prop.Name)
+            if ($liveChild -is [PSCustomObject]) {
+                Sync-JamfPrestageVersionLock -PayloadObject $prop.Value -LiveObject $liveChild -IsNested
+            }
+        }
+    }
+}
+
 function Import-JamfObject {
     <#
     .SYNOPSIS
@@ -1372,7 +1424,7 @@ function Import-JamfObject {
         [Parameter(Mandatory = $true)]
         [string]$FilePath,
 
-        # (Optional) The ID of an existing object. If provided with -Update, an update (PUT) is performed.
+        # (Optional) The ID of an existing object. If provided with -Update, an update (PUT, or PATCH for patch-software-title-configurations) is performed.
         [string]$Id,
 
         # If provided (with $Id), this switch indicates that the object should be updated rather than created.
@@ -1422,7 +1474,7 @@ function Import-JamfObject {
     } else {
         if ($Update -and $Id) {
             $endpoint = "$Resource/$Id"
-            $method = "PUT"
+            $method = if ($Resource -eq 'patch-software-title-configurations') { "PATCH" } else { "PUT" }
         } else {
             $endpoint = $Resource
             $method = "POST"
@@ -1434,6 +1486,34 @@ function Import-JamfObject {
     }
 
     try {
+        # Computer prestages enforce optimistic locking via versionLock:
+        # POST requires versionLock = 0; PUT requires the live versionLock from a fresh GET.
+        if ($Resource -eq 'computer-prestages' -and -not $isXML) {
+            $payloadObj = $payload | ConvertFrom-Json
+            if (-not ($payloadObj -is [PSCustomObject])) {
+                throw "Expected a JSON object payload for '$Resource'."
+            }
+
+            if ($Update -and $Id) {
+                $prevCfgToken = if ($null -ne $cfg) { [string](Get-JamfConfigValue -Key 'Token' -Configuration $cfg) } else { $null }
+                $livePrestage = Invoke-JamfApiCall -BaseUrl $BaseUrl -ApiVersion $resolvedApiVersion -Endpoint $endpoint -Method 'GET' -Token $Token
+                if ($null -eq $livePrestage -or -not ($livePrestage -is [PSCustomObject])) {
+                    throw "Failed to retrieve live '$Resource' object '$Id' to resolve current versionLock before update."
+                }
+                if ($null -ne $cfg) {
+                    $updatedCfgToken = [string](Get-JamfConfigValue -Key 'Token' -Configuration $cfg)
+                    if ($updatedCfgToken -ne $prevCfgToken -and -not [string]::IsNullOrWhiteSpace($updatedCfgToken)) {
+                        $Token = $updatedCfgToken
+                    }
+                }
+                Sync-JamfPrestageVersionLock -PayloadObject $payloadObj -LiveObject $livePrestage
+            } else {
+                Sync-JamfPrestageVersionLock -PayloadObject $payloadObj
+            }
+
+            $payload = $payloadObj | ConvertTo-Json -Depth 20
+        }
+
         $params = @{
             BaseUrl    = $BaseUrl
             ApiVersion = $resolvedApiVersion
@@ -1595,7 +1675,7 @@ function Invoke-GitPush {
     $sensitivePattern = '(^|[\\/])(config\.ps1|config\.local\.ps1|.*\.secrets\.ps1|\.env(\..+)?)$'
 
     # Abort if sensitive config/secret files are modified in working tree or already staged
-    $statusLines = @(git status --porcelain -- config.ps1 config.local.ps1 .env 2>&1)
+    $statusLines = @(git status --porcelain '--' config.ps1 config.local.ps1 .env 2>&1)
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to inspect git status: $($statusLines -join [Environment]::NewLine)"
     }
@@ -1618,16 +1698,17 @@ function Invoke-GitPush {
     }
 
     # Stage ONLY the backup directory (never 'git add .')
-    $addOutput = @(git add -- $BackupPath 2>&1)
+    $addOutput = @(git add '--' $BackupPath 2>&1)
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to stage backup path '$BackupPath': $($addOutput -join [Environment]::NewLine)"
     }
 
-    # Re-verify staged files contain no sensitive config files
-    $postStaged = @(git diff --cached --name-only 2>&1)
+    # Re-verify staged files under BackupPath contain no sensitive config files
+    $postStaged = @(git diff --cached --name-only '--' $BackupPath 2>&1)
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to verify staged files: $($postStaged -join [Environment]::NewLine)"
     }
+    $postStaged = @($postStaged | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
     $postSensitive = @($postStaged | Where-Object { $_ -match $sensitivePattern })
     if ($postSensitive.Count -gt 0) {
         throw "Aborting git push: sensitive file(s) detected in staged changes: $($postSensitive -join ', ')"
@@ -1638,7 +1719,7 @@ function Invoke-GitPush {
         return
     }
 
-    $commitOutput = @(git commit -m $CommitMessage 2>&1)
+    $commitOutput = @(git commit --only -m $CommitMessage '--' $BackupPath 2>&1)
     if ($LASTEXITCODE -ne 0) {
         throw "git commit failed: $($commitOutput -join [Environment]::NewLine)"
     }

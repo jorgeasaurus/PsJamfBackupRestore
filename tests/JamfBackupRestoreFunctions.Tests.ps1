@@ -79,6 +79,56 @@ Describe 'Get-JamfToken' {
 
         { Get-JamfToken -Config $script:Config } | Should -Throw '*HTTP 401*'
     }
+
+    It 'does not throw under StrictMode when no Config variable is defined' {
+        $savedConfig = $script:Config
+        Remove-Variable -Name 'Config' -Scope Script -ErrorAction SilentlyContinue
+        try {
+            Set-StrictMode -Version Latest
+            Get-JamfActiveConfig | Should -BeNullOrEmpty
+
+            Mock Invoke-WebRequest {
+                return [PSCustomObject]@{
+                    Content = '{"access_token":"strict-tok","expires_in":600}'
+                }
+            }
+
+            $tok = Get-JamfToken -BaseUrl 'https://jamf.example.com' -ClientId 'cid' -ClientSecret 'csec'
+            $tok | Should -Be 'strict-tok'
+        } finally {
+            Set-StrictMode -Off
+            $script:Config = $savedConfig
+        }
+    }
+
+    It 'preserves Credential from active Config during -BaseUrl token renewal' {
+        $sec = [System.Security.SecureString]::new()
+        foreach ($ch in 'cred-pass'.ToCharArray()) { $sec.AppendChar($ch) }
+        $sec.MakeReadOnly()
+        $cred = [PSCredential]::new('cred-user', $sec)
+
+        $script:Config = @{
+            BaseUrl    = 'https://jamf.example.com'
+            Credential = $cred
+            Token      = $null
+        }
+
+        $script:capturedAuthHeader = $null
+        $script:capturedUri = $null
+        Mock Invoke-WebRequest {
+            $script:capturedAuthHeader = $Headers['Authorization']
+            $script:capturedUri = $Uri
+            return [PSCustomObject]@{
+                Content = '{"token":"cred-renewed-tok","expires":"2099-01-01T00:00:00Z"}'
+            }
+        }
+
+        $tok = Get-JamfToken -BaseUrl $script:Config.BaseUrl
+        $tok | Should -Be 'cred-renewed-tok'
+        $script:capturedUri | Should -Be 'https://jamf.example.com/api/v1/auth/token'
+        $expectedBasic = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('cred-user:cred-pass'))
+        $script:capturedAuthHeader | Should -Be "Basic $expectedBasic"
+    }
 }
 
 Describe 'Test-AndRenewAPIToken' {
@@ -215,6 +265,67 @@ Describe 'Invoke-JamfApiCall' {
         $result.recovered | Should -BeTrue
         $script:attemptCount | Should -Be 3
         $script:sleptSeconds | Should -Be @(1, 2)
+    }
+
+    It 'does not retry POST requests on HTTP 500/502/503/504 to avoid duplicating objects' {
+        $script:attemptCount = 0
+        Mock Invoke-JamfRetryDelay { throw 'Should not retry POST on 5xx' }
+        Mock Invoke-WebRequest {
+            $script:attemptCount++
+            throw (New-MockHttpError -StatusCode 502 -Message 'Bad Gateway')
+        }
+
+        { Invoke-JamfApiCall -Endpoint 'policies/id/0' -Method 'POST' -Body '<policy/>' -XML } | Should -Throw '*HTTP 502*'
+        $script:attemptCount | Should -Be 1
+    }
+
+    It 'still retries POST requests on HTTP 429 rate-limiting' {
+        $script:attemptCount = 0
+        Mock Invoke-JamfRetryDelay {}
+        Mock Invoke-WebRequest {
+            $script:attemptCount++
+            if ($script:attemptCount -eq 1) {
+                throw (New-MockHttpError -StatusCode 429 -Headers @{ 'Retry-After' = '1' } -Message 'Too Many Requests')
+            }
+            return [PSCustomObject]@{ Content = '{"created":true}' }
+        }
+
+        $result = Invoke-JamfApiCall -Endpoint 'computer-prestages' -Method 'POST' -Body '{}' -ApiVersion 'v3' -WarningAction SilentlyContinue
+        $result.created | Should -BeTrue
+        $script:attemptCount | Should -Be 2
+    }
+
+    It 'renews token on HTTP 401 when Config authenticates only with Credential' {
+        $sec = [System.Security.SecureString]::new()
+        foreach ($ch in 'cred-pass'.ToCharArray()) { $sec.AppendChar($ch) }
+        $sec.MakeReadOnly()
+        $cred = [PSCredential]::new('cred-user', $sec)
+
+        $script:Config = @{
+            BaseUrl    = 'https://jamf.example.com'
+            ApiVersion = 'classic'
+            Credential = $cred
+            Token      = 'expired-cred-token'
+        }
+
+        $script:apiCalls = 0
+        Mock Invoke-WebRequest {
+            if ($Uri -like '*/api/v1/auth/token') {
+                return [PSCustomObject]@{
+                    Content = '{"token":"fresh-cred-token","expires":"2099-01-01T00:00:00Z"}'
+                }
+            }
+            $script:apiCalls++
+            if ($script:apiCalls -eq 1) {
+                throw (New-MockHttpError -StatusCode 401 -Message 'Expired')
+            }
+            return [PSCustomObject]@{ Content = '{"ok":true}' }
+        }
+
+        $res = Invoke-JamfApiCall -Endpoint 'policies'
+        $res.ok | Should -BeTrue
+        $script:apiCalls | Should -Be 2
+        $script:Config.Token | Should -Be 'fresh-cred-token'
     }
 }
 
@@ -429,28 +540,102 @@ echo "hello"
         $obj.name | Should -Be 'Google Chrome Patch'
     }
 
-    It 'handles v3 JSON computer-prestages in Import-JamfObject, respects -WhatIf, and emits no stray stdout' {
+    It 'exports a single multi-character string ID once without iterating characters' {
+        $script:exportedIds = @()
+        Mock Test-AndRenewAPIToken {}
+        Mock Get-JamfObjectId { return '123' }
+        Mock Export-JamfObject {
+            $script:exportedIds += $Id
+        }
+
+        Export-JamfResource -Resource 'computer-prestages'
+
+        $script:exportedIds.Count | Should -Be 1
+        $script:exportedIds[0] | Should -Be '123'
+    }
+
+    It 'uses PATCH for v2 patch-software-title-configurations updates in Import-JamfObject' {
+        $patchDir = Join-Path -Path $script:BackupRoot -ChildPath 'patch-software-title-configurations'
+        Initialize-JamfDirectory -DirectoryPath $patchDir
+        $jsonPath = Join-Path -Path $patchDir -ChildPath '77_Google_Chrome.json'
+        Write-JamfUtf8File -Path $jsonPath -Content '{"id":"77","displayName":"Google Chrome Patch"}'
+
+        Mock Invoke-JamfApiCall {
+            return [PSCustomObject]@{ id = '77'; displayName = 'Google Chrome Patch' }
+        }
+
+        $result = Import-JamfObject -Resource 'patch-software-title-configurations' -FilePath $jsonPath -Id '77' -Update -Confirm:$false
+        $result.id | Should -Be '77'
+        Should -Invoke Invoke-JamfApiCall -Times 1 -ParameterFilter {
+            $ApiVersion -eq 'v2' -and $Endpoint -eq 'patch-software-title-configurations/77' -and $Method -eq 'PATCH' -and -not $XML
+        }
+    }
+
+    It 'handles v3 JSON computer-prestages in Import-JamfObject with live versionLock on update, respects -WhatIf, and emits no stray stdout' {
         $prestageDir = Join-Path -Path $script:BackupRoot -ChildPath 'computer-prestages'
         Initialize-JamfDirectory -DirectoryPath $prestageDir
         $jsonPath = Join-Path -Path $prestageDir -ChildPath '12_Corp_Prestage.json'
-        Write-JamfUtf8File -Path $jsonPath -Content '{"id":"12","displayName":"Corp Prestage"}'
+        Write-JamfUtf8File -Path $jsonPath -Content '{"id":"12","displayName":"Corp Prestage","versionLock":3,"skipSetupItems":{"Biometric":true},"locationInformation":{"id":"-1","versionLock":1}}'
 
+        $script:capturedPutBody = $null
         Mock Invoke-JamfApiCall {
+            if ($Method -eq 'GET') {
+                return [PSCustomObject]@{
+                    id                  = '12'
+                    versionLock         = 9
+                    skipSetupItems      = [PSCustomObject]@{ Biometric = $false }
+                    locationInformation = [PSCustomObject]@{ id = '-1'; versionLock = 5 }
+                }
+            }
+            $script:capturedPutBody = $Body
             return [PSCustomObject]@{ id = '12'; status = 'updated' }
         }
 
-        # -WhatIf must make zero API calls
+        # -WhatIf must make zero API calls (not even the live GET)
         $whatIfResult = Import-JamfObject -Resource 'computer-prestages' -FilePath $jsonPath -Id '12' -Update -WhatIf
         $whatIfResult | Should -BeNullOrEmpty
         Should -Invoke Invoke-JamfApiCall -Times 0
 
-        # Real call routes to v3 computer-prestages/12 PUT with JSON and no stray Write-Output
+        # Real update fetches live versionLock via GET then sends PUT with live locks and no stray stdout
         $result = @(Import-JamfObject -Resource 'computer-prestages' -FilePath $jsonPath -Id '12' -Update -Confirm:$false)
+        Should -Invoke Invoke-JamfApiCall -Times 1 -ParameterFilter {
+            $ApiVersion -eq 'v3' -and $Endpoint -eq 'computer-prestages/12' -and $Method -eq 'GET'
+        }
         Should -Invoke Invoke-JamfApiCall -Times 1 -ParameterFilter {
             $ApiVersion -eq 'v3' -and $Endpoint -eq 'computer-prestages/12' -and $Method -eq 'PUT' -and -not $XML
         }
+        $sent = $script:capturedPutBody | ConvertFrom-Json
+        $sent.versionLock | Should -Be 9
+        $sent.locationInformation.versionLock | Should -Be 5
+        $sent.skipSetupItems.PSObject.Properties['versionLock'] | Should -BeNullOrEmpty
         $result.Count | Should -Be 1
         $result[0].status | Should -Be 'updated'
+    }
+
+    It 'resets computer-prestages versionLock to 0 on create (POST)' {
+        $prestageDir = Join-Path -Path $script:BackupRoot -ChildPath 'computer-prestages'
+        Initialize-JamfDirectory -DirectoryPath $prestageDir
+        $jsonPath = Join-Path -Path $prestageDir -ChildPath '12_Corp_Prestage.json'
+        Write-JamfUtf8File -Path $jsonPath -Content '{"id":"12","displayName":"Corp Prestage","versionLock":7,"skipSetupItems":{"Biometric":true},"locationInformation":{"id":"-1","versionLock":4},"accountSettings":{"id":"-1","versionLock":2}}'
+
+        $script:capturedPostBody = $null
+        Mock Invoke-JamfApiCall {
+            $script:capturedPostBody = $Body
+            return [PSCustomObject]@{ id = '99' }
+        }
+
+        $result = Import-JamfObject -Resource 'computer-prestages' -FilePath $jsonPath -Confirm:$false
+        $result.id | Should -Be '99'
+        Should -Invoke Invoke-JamfApiCall -Times 0 -ParameterFilter { $Method -eq 'GET' }
+        Should -Invoke Invoke-JamfApiCall -Times 1 -ParameterFilter {
+            $ApiVersion -eq 'v3' -and $Endpoint -eq 'computer-prestages' -and $Method -eq 'POST' -and -not $XML
+        }
+
+        $sent = $script:capturedPostBody | ConvertFrom-Json
+        $sent.versionLock | Should -Be 0
+        $sent.locationInformation.versionLock | Should -Be 0
+        $sent.accountSettings.versionLock | Should -Be 0
+        $sent.skipSetupItems.PSObject.Properties['versionLock'] | Should -BeNullOrEmpty
     }
 }
 
@@ -494,7 +679,7 @@ Describe 'Invoke-GitPush safety' {
         $staged.Count | Should -Be 0
     }
 
-    It 'commits and pushes only BackupPath while leaving unrelated files untracked' {
+    It 'commits and pushes only BackupPath while leaving unrelated untracked and pre-staged files out of the commit' {
         $bareRemote = Join-Path -Path $TestDrive -ChildPath ("remote_" + [guid]::NewGuid().ToString('N') + '.git')
         git init -q --bare $bareRemote
         git remote add origin $bareRemote
@@ -504,13 +689,24 @@ Describe 'Invoke-GitPush safety' {
         New-Item -Path $backupDir -ItemType Directory -Force | Out-Null
         Write-JamfUtf8File -Path (Join-Path $backupDir '1_Policy.xml') -Content '<policy/>'
         Write-JamfUtf8File -Path (Join-Path $script:TempRepo 'unrelated.txt') -Content 'must remain untracked'
+        Write-JamfUtf8File -Path (Join-Path $script:TempRepo 'staged_unrelated.txt') -Content 'must stay staged and uncommitted'
+        git add staged_unrelated.txt
 
         Invoke-GitPush -BackupPath $backupDir -Confirm:$false
 
         $committedFiles = @(git show --pretty='' --name-only HEAD)
         $committedFiles | Should -Contain 'JAMF_Backup/1_Policy.xml'
         $committedFiles | Should -Not -Contain 'unrelated.txt'
+        $committedFiles | Should -Not -Contain 'staged_unrelated.txt'
         $committedFiles | Should -Not -Contain 'config.ps1'
+
+        $stillStaged = @(git diff --cached --name-only)
+        $stillStaged | Should -Contain 'staged_unrelated.txt'
+
+        # Re-running with no changes in BackupPath must not commit the unrelated staged file
+        $headBefore = git rev-parse HEAD
+        Invoke-GitPush -BackupPath $backupDir -Confirm:$false
+        (git rev-parse HEAD) | Should -Be $headBefore
     }
 }
 
