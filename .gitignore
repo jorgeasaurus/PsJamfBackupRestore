@@ -1,0 +1,16 @@
+# Local configuration and secrets
+config.ps1
+config.local.ps1
+*.secrets.ps1
+.env
+.env.*
+*.key
+*.pem
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+
+# Test and analyzer outputs
+testResults.xml
+coverage.xml
