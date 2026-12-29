@@ -5,17 +5,20 @@ Updates a Jamf API role with required Create, Read, and Update privileges.
 .DESCRIPTION
 This script retrieves all available privileges from the Jamf API and filters them to include only those objects that have Create, Read, and Update capabilities. It then updates a specified API role with these filtered privileges.
 
-.PARAMETER apiRoleName
+.PARAMETER ApiRoleName
 The name of the API role to update. Default is "BackupRestoreClient".
 
 .NOTES
 Requires:
-- config.ps1 file in the same directory containing Jamf API configuration
+- config.local.ps1 (recommended, gitignored) or config.ps1 file containing Jamf API configuration
 - JamfBackupRestoreFunctions.ps1 file containing required functions
 - Valid Jamf Pro API credentials
 
 .EXAMPLE
 .\AddApiRolePrivileges.ps1
+
+.EXAMPLE
+.\AddApiRolePrivileges.ps1 -ApiRoleName "MyCustomRole"
 
 .FUNCTIONALITY
 - Authenticates with Jamf Pro API
@@ -33,30 +36,41 @@ Displays status messages about the operation progress and results, including:
 
 .NOTES
 Author: Jorge Suarez
-
 #>
 
-$apiRoleName = "BackupRestoreClient" # Name of the role to update
+[CmdletBinding()]
+param (
+    [string]$ApiRoleName = "BackupRestoreClient"
+)
 
-. (Join-Path (Get-Location) "config.ps1")
-. (Join-Path (Get-Location) "JamfBackupRestoreFunctions.ps1")
+$baseDir = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) { $PSScriptRoot } else { (Get-Location).Path }
+$localConfigPath = Join-Path -Path $baseDir -ChildPath "config.local.ps1"
+$defaultConfigPath = Join-Path -Path $baseDir -ChildPath "config.ps1"
+$configPath = if (Test-Path -LiteralPath $localConfigPath) { $localConfigPath } else { $defaultConfigPath }
+
+. $configPath
+. (Join-Path -Path $baseDir -ChildPath "JamfBackupRestoreFunctions.ps1")
+
+if ($null -eq $script:Config) {
+    throw "Config is not initialized."
+}
 
 $script:Config.Token = Get-JamfToken -Config $script:Config
 
-# Find the BackupRestoreRole ID
-$roles = Invoke-JamfApiCall -endpoint "api-roles" -token $script:Config.Token -ApiVersion "v1"
-$role = $roles.results | Where-Object { $_.displayName -eq $apiRoleName  }
+# Find the API Role ID
+$roles = Invoke-JamfApiCall -Endpoint "api-roles" -Token $script:Config.Token -ApiVersion "v1"
+$role = $roles.results | Where-Object { $_.displayName -eq $ApiRoleName }
 if (-not $role) {
-    Write-Host "Role '$apiRoleName' not found. Exiting." -ForegroundColor Red
-    exit
+    Write-Host "Role '$ApiRoleName' not found. Exiting." -ForegroundColor Red
+    exit 1
 }
 $roleId = $role.id
 
 # Get all available privileges
-$allPrivilegesResponse = Invoke-JamfApiCall -endpoint "api-role-privileges" -token $Script:Config.Token -ApiVersion "v1"
+$allPrivilegesResponse = Invoke-JamfApiCall -Endpoint "api-role-privileges" -Token $script:Config.Token -ApiVersion "v1"
 if (-not $allPrivilegesResponse) {
     Write-Host "Failed to retrieve privileges list. Exiting." -ForegroundColor Red
-    exit
+    exit 1
 }
 $allPrivileges = $allPrivilegesResponse.privileges
 
@@ -68,9 +82,9 @@ foreach ($object in $objectNames) {
     $create = "Create $object"
     $read = "Read $object"
     $update = "Update $object"
-    
-    if (($allPrivileges -contains $create) -and 
-        ($allPrivileges -contains $read) -and 
+
+    if (($allPrivileges -contains $create) -and
+        ($allPrivileges -contains $read) -and
         ($allPrivileges -contains $update)) {
         $crudPrivileges += $create
         $crudPrivileges += $read
@@ -80,15 +94,17 @@ foreach ($object in $objectNames) {
 
 # Prepare the update payload as a JSON string
 $updatePayload = @{
-    privileges = $crudPrivileges
+    displayName = $role.displayName
+    privileges  = $crudPrivileges
 } | ConvertTo-Json -Depth 10
 
 # Update the role
-Write-Host "Updating BackupRestoreRole (ID: $roleId) with required privileges..." -ForegroundColor Cyan
-$result = Invoke-JamfApiCall -endpoint "api-roles/$roleId" -token $Script:Config.Token -method "PUT" -body $updatePayload -ApiVersion "v1"
+Write-Host "Updating '$ApiRoleName' (ID: $roleId) with required privileges..." -ForegroundColor Cyan
+$result = Invoke-JamfApiCall -Endpoint "api-roles/$roleId" -Token $script:Config.Token -Method "PUT" -Body $updatePayload -ApiVersion "v1"
 if ($result) {
-    Write-Host "BackupRestoreRole updated successfully with $($crudPrivileges.Count) privileges!" -ForegroundColor Green
+    Write-Host "Role '$ApiRoleName' updated successfully with $($crudPrivileges.Count) privileges!" -ForegroundColor Green
     Write-Host "Applied privileges: $($crudPrivileges -join ', ')"
 } else {
-    Write-Host "Failed to update BackupRestoreRole." -ForegroundColor Red
+    Write-Host "Failed to update role '$ApiRoleName'." -ForegroundColor Red
+    exit 1
 }

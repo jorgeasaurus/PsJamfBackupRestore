@@ -1,33 +1,30 @@
+# Usage Example:
+$baseDir = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) { $PSScriptRoot } else { (Get-Location).Path }
+$localConfigPath = Join-Path -Path $baseDir -ChildPath "config.local.ps1"
+$configPath = if (Test-Path -LiteralPath $localConfigPath) { $localConfigPath } else { Join-Path -Path $baseDir -ChildPath "config.ps1" }
 
-# Usage Example: 
-. (Join-Path (Get-Location) "config.ps1")
-. (Join-Path (Get-Location) "JamfBackupRestoreFunctions.ps1")
+. $configPath
+. (Join-Path -Path $baseDir -ChildPath "JamfBackupRestoreFunctions.ps1")
 
 if ($null -eq $script:Config) {
     throw "Config is not initialized."
 }
 
-# Request a Jamf token
-$tokenParams = @{
-    Username = $script:Config.Username
-    Password = $script:Config.Password
-    BaseUrl  = $script:Config.BaseUrl
-}
-
-$script:Config.Token = Get-JamfToken @tokenParams
+# Request a Jamf token using OAuth (ClientId/ClientSecret) or Basic auth from $script:Config
+$script:Config.Token = Get-JamfToken -Config $script:Config
 
 # Download multiple resource objects from Jamf Pro
 @(
     "osxconfigurationprofiles",
     "mobiledeviceconfigurationprofiles",
     "scripts",
-    "restrictedsoftware", 
-    "policies", 
-    "computer-prestages", 
+    "restrictedsoftware",
+    "policies",
+    "computer-prestages",
     "computerextensionattributes",
     "computergroups",
-    "mobiledevicegroups", 
-    "mobiledeviceextensionattributes", 
+    "mobiledevicegroups",
+    "mobiledeviceextensionattributes",
     "departments",
     "buildings",
     "categories",
@@ -41,45 +38,49 @@ $script:Config.Token = Get-JamfToken @tokenParams
     "printers",
     "dockitems"
 ) | ForEach-Object {
-    Download-JamfObjects -resource $_ -ClearExports
+    Export-JamfResource -Resource $_ -ClearExports
 }
 
-# Download a single object from Jamf Pro
-Download-JamfObject -ID "3" -Resource "osxconfigurationprofiles"
+# Download a single object from Jamf Pro (defaults DownloadDirectory to DataFolder/<Resource>)
+Export-JamfObject -Id "3" -Resource "osxconfigurationprofiles"
 
-# Upload an updated object back into Jamf Pro
-Upload-JamfObject `
+# Upload an updated configuration profile XML object back into Jamf Pro (supports -WhatIf)
+Import-JamfObject `
     -Token $script:Config.Token `
-    -FilePath "$($script:Config.DataFolder)/osxconfigurationprofiles/9_Browser_Profile_Settings.xml" `
+    -FilePath (Join-Path $script:Config.DataFolder "osxconfigurationprofiles/9_Browser_Profile_Settings.xml") `
     -Resource "osxconfigurationprofiles" `
     -Id "9" `
-    -Update
+    -Update `
+    -WhatIf
 
-#Upload an updated policy object into Jamf Pro 
-Upload-JamfObject `
+# Upload an updated policy object into Jamf Pro
+Import-JamfObject `
     -Token $script:Config.Token `
     -Resource "policies" `
-    -FilePath "$($script:Config.DataFolder)/policies/3_Google_Chrome.xml" `
+    -FilePath (Join-Path $script:Config.DataFolder "policies/3_Google_Chrome.xml") `
     -Id "3" `
     -Update
 
-# Upload a new category object into Jamf Pro 
-Upload-JamfObject `
+# Upload a new category object into Jamf Pro
+Import-JamfObject `
     -Token $script:Config.Token `
-    -FilePath "$($script:Config.DataFolder)/categories/Security.xml" `
+    -FilePath (Join-Path $script:Config.DataFolder "categories/Security.xml") `
     -Resource "categories"
 
-# Upload all policies from backup
-Upload-JamfObjects -Resource "policies"
+# Upload all policies from backup (Classic resources default to *.xml)
+Import-JamfResource -Resource "policies"
 
-# Update specific policies by ID
-Upload-JamfObjects -Resource "departments" -Ids @(1, 2) -Update
+# Upload all computer prestages from backup (v3 resources default to *.json)
+Import-JamfResource -Resource "computer-prestages" -WhatIf
+
+# Update specific departments by ID
+Import-JamfResource -Resource "departments" -Ids @(1, 2) -Update
 
 # Upload and update existing objects
-Upload-JamfObjects -Resource "buildings" -Update
+Import-JamfResource -Resource "buildings" -Update
 
 # Upload from a custom directory
-Upload-JamfObjects -Resource "policies" -SourceDirectory (Join-Path (Get-Location) "CustomBackup/policies")
+Import-JamfResource -Resource "policies" -SourceDirectory (Join-Path (Get-Location) "CustomBackup/policies")
 
 # Revoke Token
-Invalidate-JamfToken -Token $script:Config.Token
+Revoke-JamfToken -Token $script:Config.Token
